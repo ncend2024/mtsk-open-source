@@ -1,0 +1,102 @@
+# 用法：放进 fork 仓库的 .github/workflows/ 目录，推上去 → Actions → 手动运行 → 下载 artifact。
+# 产物：未签名 IPA（Pro 全功能已解锁）+ 一份供本机重签用的空权限文件。
+name: Build iOS IPA (Pro unlocked)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 云端构建机标签（排队久就换一个）
+        required: false
+        default: macos-26
+        type: choice
+        options:
+          - macos-26
+          - macos-latest
+          - macos-15
+          - macos-14
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    env:
+      ARCHIVE: ${{ runner.temp }}/mtsk.xcarchive
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 选择 Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: 工具链与工程配置
+        run: |
+          xcodebuild -version
+          xcodebuild -project mtsk.xcodeproj -list
+
+      - name: 解析 Swift Package 依赖
+        run: xcodebuild -resolvePackageDependencies -project mtsk.xcodeproj -scheme mtsk
+
+      # 只靠 -configuration SelfSigned 解锁，不要手动传 SWIFT_ACTIVE_COMPILATION_CONDITIONS
+      # 或 MTSK_BUILD_CHANNEL：工程里的 premium_build_guard.py 会交叉校验配置名与编译宏，
+      # 手动覆盖反而会被判定为非法构建而导致打包失败。
+      - name: 筑 archive（SelfSigned = Pro 全解锁，不签名）
+        run: |
+          set -o pipefail
+          xcodebuild -project mtsk.xcodeproj -scheme mtsk-SelfSigned \
+            -configuration SelfSigned \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            archive 2>&1 | tee "$RUNNER_TEMP/archive.log" | tail -80
+
+      - name: 自检解锁是否真的生效
+        run: |
+          set -e
+          APP="$ARCHIVE/Products/Applications/mtsk.app"
+          test -d "$APP"
+          BIN="$APP/$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")"
+          if ! grep -aq MTSK_SELF_SIGNED_FULL_ACCESS_V1 "$BIN"; then
+            echo "error: 二进制里没有全功能标记，说明 SelfSigned 配置没生效" >&2
+            exit 1
+          fi
+          echo "Pro 全功能标记已编译进二进制"
+
+      - name: 打成 IPA
+        run: |
+          set -e
+          rm -rf "$RUNNER_TEMP/ipa"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$ARCHIVE/Products/Applications/mtsk.app" "$RUNNER_TEMP/ipa/Payload/mtsk.app"
+          ( cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/mtsk-unsigned.ipa" Payload )
+
+      - name: 生成重签用空权限文件
+        # 原版 Config/mtsk.entitlements 申请了 iCloud 容器、App Attest 和
+        # group.com.mantou.mtsk 共享组，个人 Apple ID 签不出这些能力，
+        # 直接沿用会让本机重签失败。这里给出空权限版本，重签时用它替换。
+        run: |
+          cat > "$RUNNER_TEMP/entitlements-empty.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict/>
+          </plist>
+          PLIST
+          plutil -lint "$RUNNER_TEMP/entitlements-empty.plist"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtsk-unsigned-pro-unlocked
+          path: |
+            ${{ runner.temp }}/mtsk-unsigned.ipa
+            ${{ runner.temp }}/entitlements-empty.plist
+          if-no-files-found: error
+          retention-days: 14
