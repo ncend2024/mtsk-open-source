@@ -1,5 +1,6 @@
-# 用法：放进 fork 仓库的 .github/workflows/ 目录，推上去 → Actions → 手动运行 → 下载 artifact。
-# 产物：未签名 IPA（Pro 全功能已解锁）+ 一份供本机重签用的空权限文件。
+# 用法：覆盖 fork 仓库 .github/workflows/ 下的同名文件，推上去 → Actions → 手动运行 → 下载 artifact。
+# 相比上一版新增：构建前自动应用上游 PR #57（iOS 16 导航卡死修复）。
+# 产物：未签名 IPA（Pro 全功能已解锁 + iOS 16 导航修复）+ 供本机重签用的空权限文件。
 name: Build iOS IPA (Pro unlocked)
 
 on:
@@ -32,6 +33,76 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------
+      # 应用上游 PR #57：fix(ios16) 兼容回退 NavigationView，修复详情页卡死被 watchdog 杀掉
+      # 根因：iOS 16 的 NavigationStack 存在 AttributeGraph 无限布局循环（body 约 40 次/秒反复求值），
+      #      iOS 17 已修复。改法是把 4 处可用性判断从 iOS 16.0 抬到 iOS 17.0，
+      #      让 iOS 16 走原有的 NavigationView / navigationBarHidden 回退分支。
+      # 这里用带上下文的精确匹配而不是直接 git apply：本 fork 的基线可能与 PR 的基线有行号偏移，
+      # 任何一处没命中都会立刻报错退出，不会白跑十几分钟的构建。
+      # ------------------------------------------------------------------
+      - name: 应用 iOS 16 导航修复（上游 PR #57）
+        run: |
+          set -e
+          cat > "$RUNNER_TEMP/apply_pr57.py" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          def patch(path, jobs):
+              p = pathlib.Path(path)
+              if not p.is_file():
+                  print(f"error: 找不到源文件 {path}", file=sys.stderr)
+                  return 1
+              text = p.read_text(encoding="utf-8")
+              for label, pattern, repl in jobs:
+                  # 保留匹配到的换行与缩进，只把 16.0 抬到 17.0
+                  new_text, count = re.subn(pattern, repl, text)
+                  if count != 1:
+                      print(f"error: {label} 在 {path} 命中 {count} 次（应为 1 次）",
+                            file=sys.stderr)
+                      return 1
+                  text = new_text
+                  print(f"patched: {label} -> {path}")
+              p.write_text(text, encoding="utf-8")
+              return 0
+
+          # (标签, 匹配模式, 替换)
+          # 每个锚点都带上下文的第二行做限定，保证只命中 PR #57 要改的那一处：
+          # RootView 里共有 6 处 iOS 16 判断，PR 只改 3 处，其余（NavigationStack 本体、
+          # navigationDestination(for:)、hidesTabBarOnPush 的 tabBar 分支）必须保持不动。
+          ROOT = "mtsk/App/RootView.swift"
+          UNI = "mtsk/Presentation/DesignSystem/UnifiedNavigation.swift"
+
+          rc = 0
+          rc |= patch(ROOT, [
+              # CompatibleNavigationRoot：iOS 16 回退 NavigationView
+              ("CompatibleNavigationRoot",
+               r"if #available\(iOS 16\.0, \*\) \{(\s*\n\s*if prefersSplitNavigation)",
+               r"if #available(iOS 17.0, *) {\1"),
+              # compatibleNavigationDestination(item:)：iOS 16 走已有的 NavigationLink(isActive:) 分支
+              # 用 isPresented: Binding( 限定，与 stack-based 的 navigationDestination(for:) 区分开
+              ("compatibleNavigationDestination(item:)",
+               r"if #available\(iOS 16\.0, \*\) \{(\s*\n\s*self\.navigationDestination\(\s*\n\s*isPresented: Binding\()",
+               r"if #available(iOS 17.0, *) {\1"),
+              # hidesNavigationBarCompat（RootView 完整版）
+              ("hidesNavigationBarCompat/RootView",
+               r"\} else if #available\(iOS 16\.0, \*\) \{(\s*\n\s*toolbar\(hidden)",
+               r"} else if #available(iOS 17.0, *) {\1"),
+          ])
+          rc |= patch(UNI, [
+              # hidesNavigationBarCompat（UnifiedNavigation 简版）
+              ("hidesNavigationBarCompat/UnifiedNavigation",
+               r"if #available\(iOS 16\.0, \*\) \{(\s*\n\s*self\.toolbar\(hidden)",
+               r"if #available(iOS 17.0, *) {\1"),
+          ])
+          sys.exit(rc)
+          PY
+          /usr/bin/python3 "$RUNNER_TEMP/apply_pr57.py"
+          echo "--- 改动确认 ---"
+          git --no-pager diff --stat
+          git --no-pager diff -U2
 
       - name: 选择 Xcode
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
