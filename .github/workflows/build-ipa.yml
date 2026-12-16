@@ -1,6 +1,7 @@
 # 用法：覆盖 fork 仓库 .github/workflows/ 下的同名文件，推上去 → Actions → 手动运行 → 下载 artifact。
-# 相比上一版新增：构建前自动应用上游 PR #57（iOS 16 导航卡死修复）。
-# 产物：未签名 IPA（Pro 全功能已解锁 + iOS 16 导航修复）+ 供本机重签用的空权限文件。
+# 相比上一版：iOS 16 导航修复改为完整回退 NavigationView，
+# 修复设置页带 > 二级菜单一点击就卡死（iOS 16.1 实测待验证）。
+# 产物：未签名 IPA（Pro 全功能已解锁 + iOS 16 完整导航修复）+ 供本机重签用的空权限文件。
 name: Build iOS IPA (Pro unlocked)
 
 on:
@@ -35,71 +36,142 @@ jobs:
       - uses: actions/checkout@v4
 
       # ------------------------------------------------------------------
-      # 应用上游 PR #57：fix(ios16) 兼容回退 NavigationView，修复详情页卡死被 watchdog 杀掉
-      # 根因：iOS 16 的 NavigationStack 存在 AttributeGraph 无限布局循环（body 约 40 次/秒反复求值），
-      #      iOS 17 已修复。改法是把 4 处可用性判断从 iOS 16.0 抬到 iOS 17.0，
-      #      让 iOS 16 走原有的 NavigationView / navigationBarHidden 回退分支。
-      # 这里用带上下文的精确匹配而不是直接 git apply：本 fork 的基线可能与 PR 的基线有行号偏移，
-      # 任何一处没命中都会立刻报错退出，不会白跑十几分钟的构建。
+      # iOS 16 完整导航回退修复（设置页二级菜单卡死）
+      #
+      # 上一版只套上游 PR #57 的 4 处：CompatibleNavigationRoot 回退
+      # NavigationView、compatibleNavigationDestination 改走
+      # NavigationLink(isActive:)。但 PR #55 合入后主栈已换成
+      # PathBoundNavigationRoot，iOS 16.1 上仍是 NavigationStack(path:)，
+      # 设置页又是被 push 进去的页面，在里面点带 > 的二级行就会卡死
+      # 停在设置页。这一版把主栈也一起回退，做到 iOS 16 全程
+      # NavigationView + NavigationLink(isActive:)（即原 iOS 15 通路），
+      # 不再混用 NavigationStack：
+      #   1. CompatibleNavigationRoot      iOS 16 -> NavigationView
+      #   2. PathBoundNavigationRoot       iOS 16 -> NavigationView（关键新增）
+      #   3. rootRouteDestination          去掉 navigationDestination(for:)
+      #   4. compatibleNavigationDestination iOS 16 -> NavigationLink(isActive:)
+      #   5. hidesNavigationBarCompat x2   iOS 16 -> navigationBarHidden
+      #   6. RootNavigationCoordinator.present() iOS 16 走清空重推逻辑
+      #   7. SearchDetailPush              iOS 16 改走 NavigationLink(isActive:)，
+      #      不再走根栈 path push（主栈已不是 NavigationStack）
+      # iOS 17+ 行为不变。任一锚点没命中立刻报错，不会白跑构建。
       # ------------------------------------------------------------------
-      - name: 应用 iOS 16 导航修复（上游 PR #57）
+      - name: 应用 iOS 16 完整导航修复（设置页二级菜单卡死）
         run: |
           set -e
-          cat > "$RUNNER_TEMP/apply_pr57.py" <<'PY'
+          cat > "$RUNNER_TEMP/apply_ios16_fix.py" <<'PY'
           import pathlib
-          import re
           import sys
 
-          def patch(path, jobs):
-              p = pathlib.Path(path)
-              if not p.is_file():
-                  print(f"error: 找不到源文件 {path}", file=sys.stderr)
-                  return 1
-              text = p.read_text(encoding="utf-8")
-              for label, pattern, repl in jobs:
-                  # 保留匹配到的换行与缩进，只把 16.0 抬到 17.0
-                  new_text, count = re.subn(pattern, repl, text)
-                  if count != 1:
-                      print(f"error: {label} 在 {path} 命中 {count} 次（应为 1 次）",
-                            file=sys.stderr)
-                      return 1
-                  text = new_text
-                  print(f"patched: {label} -> {path}")
-              p.write_text(text, encoding="utf-8")
-              return 0
-
-          # (标签, 匹配模式, 替换)
-          # 每个锚点都带上下文的第二行做限定，保证只命中 PR #57 要改的那一处：
-          # RootView 里共有 6 处 iOS 16 判断，PR 只改 3 处，其余（NavigationStack 本体、
-          # navigationDestination(for:)、hidesTabBarOnPush 的 tabBar 分支）必须保持不动。
-          ROOT = "mtsk/App/RootView.swift"
-          UNI = "mtsk/Presentation/DesignSystem/UnifiedNavigation.swift"
+          JOBS = [('mtsk/App/RootView.swift',
+            'CompatibleNavigationRoot -> NavigationView on iOS16',
+            '        if #available(iOS 16.0, *) {\n            if prefersSplitNavigation {',
+            '        if #available(iOS 17.0, *) {\n            if prefersSplitNavigation {'),
+           ('mtsk/App/RootView.swift',
+            'PathBoundNavigationRoot -> NavigationView on iOS16',
+            '    var body: some View {\n'
+            '        if #available(iOS 16.4, *) {\n'
+            '            NavigationStack {\n'
+            '                content()\n'
+            '            }\n'
+            '        } else if #available(iOS 16.0, *) {\n'
+            '            NavigationStack(path: $path) {\n'
+            '                content()\n'
+            '            }\n'
+            '        } else {\n'
+            '            NavigationView {\n'
+            '                content()\n'
+            '            }\n'
+            '            .navigationViewStyle(StackNavigationViewStyle())\n'
+            '        }\n'
+            '    }',
+            '    var body: some View {\n'
+            '        // iOS 16 complete fallback to NavigationView. Keeping the main\n'
+            '        // stack on NavigationStack while inner pages use legacy links\n'
+            '        // freezes when tapping secondary rows in Settings on iOS 16.1.\n'
+            '        if #available(iOS 17.0, *) {\n'
+            '            NavigationStack {\n'
+            '                content()\n'
+            '            }\n'
+            '        } else {\n'
+            '            NavigationView {\n'
+            '                content()\n'
+            '            }\n'
+            '            .navigationViewStyle(StackNavigationViewStyle())\n'
+            '        }\n'
+            '    }'),
+           ('mtsk/App/RootView.swift',
+            'rootRouteDestination -> compatible link on iOS16',
+            '    ) -> some View {\n'
+            '        if #available(iOS 16.4, *) {\n'
+            '            self.compatibleNavigationDestination(item: route, destination: destination)\n'
+            '        } else if #available(iOS 16.0, *) {\n'
+            '            self.navigationDestination(for: AppRoute.self, destination: destination)\n'
+            '        } else {\n'
+            '            self.compatibleNavigationDestination(item: route, destination: destination)\n'
+            '        }\n'
+            '    }',
+            '    ) -> some View {\n'
+            '        // iOS 17+: navigationDestination(isPresented:) via compatible wrapper.\n'
+            '        // iOS 16 and below: NavigationLink(isActive:) inside NavigationView.\n'
+            '        self.compatibleNavigationDestination(item: route, destination: destination)\n'
+            '    }'),
+           ('mtsk/App/RootView.swift',
+            'compatibleNavigationDestination -> NavigationLink on iOS16',
+            '        if #available(iOS 16.0, *) {\n'
+            '            self.navigationDestination(\n'
+            '                isPresented: Binding(',
+            '        if #available(iOS 17.0, *) {\n'
+            '            self.navigationDestination(\n'
+            '                isPresented: Binding('),
+           ('mtsk/App/RootView.swift',
+            'hidesNavigationBarCompat RootView -> legacy on iOS16',
+            '        } else if #available(iOS 16.0, *) {\n'
+            '            toolbar(hidden ? .hidden : .visible, for: .navigationBar)',
+            '        } else if #available(iOS 17.0, *) {\n'
+            '            toolbar(hidden ? .hidden : .visible, for: .navigationBar)'),
+           ('mtsk/Presentation/DesignSystem/UnifiedNavigation.swift',
+            'hidesNavigationBarCompat Unified -> legacy on iOS16',
+            '        if #available(iOS 16.0, *) {\n'
+            '            self.toolbar(hidden ? .hidden : .visible, for: .navigationBar)',
+            '        if #available(iOS 17.0, *) {\n'
+            '            self.toolbar(hidden ? .hidden : .visible, for: .navigationBar)'),
+           ('mtsk/App/RootNavigationCoordinator.swift',
+            'present() clear-reset on iOS16',
+            '        if #available(iOS 16.4, *) {\n'
+            '            // 16.4+ 走 navigationDestination(isPresented:) 兼容包装，机制正常。',
+            '        if #available(iOS 17.0, *) {\n'
+            '            // iOS 17+ 走 navigationDestination(isPresented:) 兼容包装，机制正常。'),
+           ('mtsk/Presentation/Search/SearchView.swift',
+            'SearchDetailPush -> NavigationLink on iOS16',
+            '        } else if let pushDetailLegacy, #available(iOS 16.0, *) {',
+            '        } else if let pushDetailLegacy, #available(iOS 17.0, *) {\n'
+            '            // Unreachable on iOS 16 by design: the main stack is now\n'
+            '            // NavigationView, so search detail uses the legacy\n'
+            '            // NavigationLink(isActive:) branch below instead of\n'
+            '            // pushing through the root NavigationStack path.')]
 
           rc = 0
-          rc |= patch(ROOT, [
-              # CompatibleNavigationRoot：iOS 16 回退 NavigationView
-              ("CompatibleNavigationRoot",
-               r"if #available\(iOS 16\.0, \*\) \{(\s*\n\s*if prefersSplitNavigation)",
-               r"if #available(iOS 17.0, *) {\1"),
-              # compatibleNavigationDestination(item:)：iOS 16 走已有的 NavigationLink(isActive:) 分支
-              # 用 isPresented: Binding( 限定，与 stack-based 的 navigationDestination(for:) 区分开
-              ("compatibleNavigationDestination(item:)",
-               r"if #available\(iOS 16\.0, \*\) \{(\s*\n\s*self\.navigationDestination\(\s*\n\s*isPresented: Binding\()",
-               r"if #available(iOS 17.0, *) {\1"),
-              # hidesNavigationBarCompat（RootView 完整版）
-              ("hidesNavigationBarCompat/RootView",
-               r"\} else if #available\(iOS 16\.0, \*\) \{(\s*\n\s*toolbar\(hidden)",
-               r"} else if #available(iOS 17.0, *) {\1"),
-          ])
-          rc |= patch(UNI, [
-              # hidesNavigationBarCompat（UnifiedNavigation 简版）
-              ("hidesNavigationBarCompat/UnifiedNavigation",
-               r"if #available\(iOS 16\.0, \*\) \{(\s*\n\s*self\.toolbar\(hidden)",
-               r"if #available(iOS 17.0, *) {\1"),
-          ])
+          cache = {}
+          for path, label, old, new in JOBS:
+              if path not in cache:
+                  p = pathlib.Path(path)
+                  if not p.is_file():
+                      print(f'error: missing {path}', file=sys.stderr); rc = 1; continue
+                  cache[path] = p.read_text(encoding='utf-8')
+              count = cache[path].count(old)
+              if count != 1:
+                  print(f'error: {label} in {path} matched {count} times (expected 1)', file=sys.stderr)
+                  rc = 1
+                  continue
+              cache[path] = cache[path].replace(old, new)
+              print(f'patched: {label}')
+          if rc == 0:
+              for path, text in cache.items():
+                  pathlib.Path(path).write_text(text, encoding='utf-8')
           sys.exit(rc)
           PY
-          /usr/bin/python3 "$RUNNER_TEMP/apply_pr57.py"
+          /usr/bin/python3 "$RUNNER_TEMP/apply_ios16_fix.py"
           echo "--- 改动确认 ---"
           git --no-pager diff --stat
           git --no-pager diff -U2
