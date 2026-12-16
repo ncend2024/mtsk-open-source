@@ -5,7 +5,7 @@ name: Build iOS IPA (Pro unlocked)
 on:
   workflow_dispatch:
     inputs:
-      runner:
+      machine:
         description: 云端构建机标签（排队久就换一个）
         required: false
         default: macos-26
@@ -25,9 +25,10 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner }}
-    env:
-      ARCHIVE: ${{ runner.temp }}/mtsk.xcarchive
+    # 临时目录直接用 shell 内置的 RUNNER_TEMP 环境变量。
+    # 不要在 job 级 env 块里引用 runner 上下文，那里不允许，会导致整个文件解析失败。
+    # runs-on 用 github.event.inputs 取值并带默认兜底，兼容性最稳。
+    runs-on: ${{ github.event.inputs.machine || 'macos-26' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -52,15 +53,14 @@ jobs:
           xcodebuild -project mtsk.xcodeproj -scheme mtsk-SelfSigned \
             -configuration SelfSigned \
             -destination 'generic/platform=iOS' \
-            -archivePath "$ARCHIVE" \
+            -archivePath "$RUNNER_TEMP/mtsk.xcarchive" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
-            DEVELOPMENT_TEAM= \
             archive 2>&1 | tee "$RUNNER_TEMP/archive.log" | tail -80
 
       - name: 自检解锁是否真的生效
         run: |
           set -e
-          APP="$ARCHIVE/Products/Applications/mtsk.app"
+          APP="$RUNNER_TEMP/mtsk.xcarchive/Products/Applications/mtsk.app"
           test -d "$APP"
           BIN="$APP/$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")"
           if ! grep -aq MTSK_SELF_SIGNED_FULL_ACCESS_V1 "$BIN"; then
@@ -74,7 +74,8 @@ jobs:
           set -e
           rm -rf "$RUNNER_TEMP/ipa"
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          cp -R "$ARCHIVE/Products/Applications/mtsk.app" "$RUNNER_TEMP/ipa/Payload/mtsk.app"
+          cp -R "$RUNNER_TEMP/mtsk.xcarchive/Products/Applications/mtsk.app" \
+            "$RUNNER_TEMP/ipa/Payload/mtsk.app"
           ( cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/mtsk-unsigned.ipa" Payload )
 
       - name: 生成重签用空权限文件
