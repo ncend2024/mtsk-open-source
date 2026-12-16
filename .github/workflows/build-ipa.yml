@@ -1,6 +1,7 @@
 # 用法：覆盖 fork 仓库 .github/workflows/ 下的同名文件，推上去 → Actions → 手动运行 → 下载 artifact。
 # 相比上一版：iOS 16 导航修复改为完整回退 NavigationView，
-# 修复设置页带 > 二级菜单一点击就卡死（iOS 16.1 实测待验证）。
+# 修复设置页带 > 二级菜单一点击就卡死，并修复翻书动画返回时落到空白页
+# （iOS 16.1 实测待验证）。
 # 产物：未签名 IPA（Pro 全功能已解锁 + iOS 16 完整导航修复）+ 供本机重签用的空权限文件。
 name: Build iOS IPA (Pro unlocked)
 
@@ -54,9 +55,13 @@ jobs:
       #   6. RootNavigationCoordinator.present() iOS 16 走清空重推逻辑
       #   7. SearchDetailPush              iOS 16 改走 NavigationLink(isActive:)，
       #      不再走根栈 path push（主栈已不是 NavigationStack）
+      #   8. 旧链接目的地保留 lastItem：合书动画以无动画方式把 readingItem
+      #      置 nil 时，目的地若立刻变 EmptyView，NavigationView 栈顶会
+      #      留下一页空白，要再返回一次才回首页。保留上一目的地直到 pop
+      #      完成后再清掉，搜索详情同理。
       # iOS 17+ 行为不变。任一锚点没命中立刻报错，不会白跑构建。
       # ------------------------------------------------------------------
-      - name: 应用 iOS 16 完整导航修复（设置页二级菜单卡死）
+      - name: 应用 iOS 16 完整导航修复（设置卡死 + 翻书动画返回空白页）
         run: |
           set -e
           cat > "$RUNNER_TEMP/apply_ios16_fix.py" <<'PY'
@@ -150,6 +155,171 @@ jobs:
             '            // NavigationView, so search detail uses the legacy\n'
             '            // NavigationLink(isActive:) branch below instead of\n'
             '            // pushing through the root NavigationStack path.')]
+
+          JOBS += [('mtsk/App/RootView.swift',
+            'insert LegacyItemNavigationDestination retained-destination modifier',
+            'extension View {\n    /// 根栈路由目的地注册',
+            'private struct LegacyItemNavigationDestination<Item, Destination: View>: ViewModifier '
+            '{\n'
+            '    @Binding var item: Item?\n'
+            '    let destination: (Item) -> Destination\n'
+            '    @State private var lastItem: Item?\n'
+            '\n'
+            '    func body(content: Content) -> some View {\n'
+            '        content\n'
+            '            .background(\n'
+            '                NavigationLink(\n'
+            '                    destination: Group {\n'
+            '                        // Keep the last destination while popping. Switching\n'
+            '                        // straight to EmptyView when item becomes nil can\n'
+            '                        // leave a blank page on the NavigationView stack,\n'
+            '                        // e.g. after the book-close animation sets\n'
+            '                        // readingItem = nil with animations disabled.\n'
+            '                        if let value = item ?? lastItem {\n'
+            '                            destination(value)\n'
+            '                        } else {\n'
+            '                            EmptyView()\n'
+            '                        }\n'
+            '                    },\n'
+            '                    isActive: Binding(\n'
+            '                        get: { item != nil },\n'
+            '                        set: { isPresented in\n'
+            '                            if !isPresented {\n'
+            '                                item = nil\n'
+            '                            }\n'
+            '                        }\n'
+            '                    )\n'
+            '                ) {\n'
+            '                    EmptyView()\n'
+            '                }\n'
+            '                .allowsHitTesting(false)\n'
+            '                .frame(width: 0, height: 0)\n'
+            '                .opacity(0)\n'
+            '            )\n'
+            '            .onAppear {\n'
+            '                if let item { lastItem = item }\n'
+            '            }\n'
+            '            .onChange(of: item != nil) { isActive in\n'
+            '                if isActive {\n'
+            '                    lastItem = item\n'
+            '                } else {\n'
+            '                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {\n'
+            '                        if item == nil { lastItem = nil }\n'
+            '                    }\n'
+            '                }\n'
+            '            }\n'
+            '    }\n'
+            '}\n'
+            '\n'
+            'extension View {\n'
+            '    /// 根栈路由目的地注册'),
+           ('mtsk/App/RootView.swift',
+            'compatibleNavigationDestination legacy branch retains destination while popping '
+            '(book-close blank page)',
+            '        } else {\n'
+            '            self.background(\n'
+            '                NavigationLink(\n'
+            '                    destination: Group {\n'
+            '                        if let value = item.wrappedValue {\n'
+            '                            destination(value)\n'
+            '                        } else {\n'
+            '                            EmptyView()\n'
+            '                        }\n'
+            '                    },\n'
+            '                    isActive: Binding(\n'
+            '                        get: { item.wrappedValue != nil },\n'
+            '                        set: { isPresented in\n'
+            '                            if !isPresented {\n'
+            '                                item.wrappedValue = nil\n'
+            '                            }\n'
+            '                        }\n'
+            '                    )\n'
+            '                ) {\n'
+            '                    EmptyView()\n'
+            '                }\n'
+            '                .allowsHitTesting(false)\n'
+            '                .frame(width: 0, height: 0)\n'
+            '                .opacity(0)\n'
+            '            )\n'
+            '        }',
+            '        } else {\n'
+            '            self.modifier(LegacyItemNavigationDestination(item: item, destination: '
+            'destination))\n'
+            '        }'),
+           ('mtsk/Presentation/Search/SearchView.swift',
+            'SearchDetailPush retain last item state',
+            'private struct SearchDetailPush<Detail: View>: ViewModifier {\n'
+            '    @Binding var item: SearchBookItem?\n'
+            '    let detailFactory: (SearchBookItem) -> Detail',
+            'private struct SearchDetailPush<Detail: View>: ViewModifier {\n'
+            '    @Binding var item: SearchBookItem?\n'
+            '    let detailFactory: (SearchBookItem) -> Detail\n'
+            '    @State private var lastItem: SearchBookItem?'),
+           ('mtsk/Presentation/Search/SearchView.swift',
+            'SearchDetailPush legacy branch retains destination while popping (blank page)',
+            '        } else {\n'
+            '            content.background(\n'
+            '                NavigationLink(\n'
+            '                    destination: Group {\n'
+            '                        if let value = item {\n'
+            '                            detailFactory(value)\n'
+            '                        } else {\n'
+            '                            EmptyView()\n'
+            '                        }\n'
+            '                    },\n'
+            '                    isActive: Binding(\n'
+            '                        get: { item != nil },\n'
+            '                        set: { active in\n'
+            '                            if !active { item = nil }\n'
+            '                        }\n'
+            '                    )\n'
+            '                ) {\n'
+            '                    EmptyView()\n'
+            '                }\n'
+            '                .frame(width: 0, height: 0)\n'
+            '                .opacity(0)\n'
+            '                .allowsHitTesting(false)\n'
+            '            )\n'
+            '        }',
+            '        } else {\n'
+            '            content\n'
+            '                .background(\n'
+            '                    NavigationLink(\n'
+            '                        destination: Group {\n'
+            '                            // Retain destination while popping; see\n'
+            '                            // LegacyItemNavigationDestination in RootView.\n'
+            '                            if let value = item ?? lastItem {\n'
+            '                                detailFactory(value)\n'
+            '                            } else {\n'
+            '                                EmptyView()\n'
+            '                            }\n'
+            '                        },\n'
+            '                        isActive: Binding(\n'
+            '                            get: { item != nil },\n'
+            '                            set: { active in\n'
+            '                                if !active { item = nil }\n'
+            '                            }\n'
+            '                        )\n'
+            '                    ) {\n'
+            '                        EmptyView()\n'
+            '                    }\n'
+            '                    .frame(width: 0, height: 0)\n'
+            '                    .opacity(0)\n'
+            '                    .allowsHitTesting(false)\n'
+            '                )\n'
+            '                .onAppear {\n'
+            '                    if let item { lastItem = item }\n'
+            '                }\n'
+            '                .onChange(of: item != nil) { isActive in\n'
+            '                    if isActive {\n'
+            '                        lastItem = item\n'
+            '                    } else {\n'
+            '                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {\n'
+            '                            if item == nil { lastItem = nil }\n'
+            '                        }\n'
+            '                    }\n'
+            '                }\n'
+            '        }')]
 
           rc = 0
           cache = {}
